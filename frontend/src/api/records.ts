@@ -24,6 +24,8 @@ export interface RecordQuery {
   include_locked?: boolean;
   status?: string;
   report_generated?: boolean;
+  /** ISO 时间戳：只返回该时刻之后有更新的记录（增量同步游标）。 */
+  updated_after?: string;
   limit?: number;
   offset?: number;
 }

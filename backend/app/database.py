@@ -114,6 +114,9 @@ class Database:
         # 注意它不能熔断 Connection.backup() 的内部重试循环（那是 P1-2，由
         # _snapshot_database 的 progress 看门狗负责）。
         cursor.execute("PRAGMA busy_timeout=5000")
+        # 给 -wal 文件设膨胀上限：没有它，长期运行后 WAL 可能涨到数百 MB，
+        # 拖慢打开与检查点。checkpoint 成功后多余空间会被截断回收。
+        cursor.execute("PRAGMA journal_size_limit=67108864")
         global _wal_degradation_logged
         if not self._is_memory_database:
             # :memory: 库不支持 WAL（journal_mode 恒为 memory），跳过以免误报降级。
@@ -146,7 +149,33 @@ class Database:
         self._migrate_field_defaults()
         self._migrate_record_positions()
         self._migrate_project_duplicate_pathology_warning()
+        self._migrate_aggregate_indexes()
         Base.metadata.create_all(self.engine)
+
+    def _migrate_aggregate_indexes(self) -> None:
+        """Create composite indexes that keep dashboard/list queries fast on big DBs.
+
+        新库由 models.py 的 __table_args__ 建索引；这里用 CREATE INDEX IF NOT
+        EXISTS 让已安装的桌面数据库升级时补齐。
+        """
+        if self.engine.dialect.name != "sqlite":
+            return
+        with self.engine.begin() as connection:
+            record_exists = connection.exec_driver_sql(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_records'"
+            ).scalar()
+            if record_exists:
+                connection.exec_driver_sql(
+                    "CREATE INDEX IF NOT EXISTS ix_record_project_dashboard "
+                    "ON project_records (project_id, status, experiment_date, report_generated)"
+                )
+            audit_exists = connection.exec_driver_sql(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='audit_logs'"
+            ).scalar()
+            if audit_exists:
+                connection.exec_driver_sql(
+                    "CREATE INDEX IF NOT EXISTS ix_audit_created_id ON audit_logs (created_at, id)"
+                )
 
     @staticmethod
     def _sqlite_unique_columns(connection: Connection, table_name: str) -> set[tuple[str, ...]]:

@@ -45,6 +45,11 @@ MAX_ARCHIVE_FILES = 20_000
 MAX_UNCOMPRESSED_BYTES = 20 * 1024 * 1024 * 1024
 # 备份在源库被 EXCLUSIVE 锁住时的熔断上限；Connection.backup 会无限重试 BUSY。
 BACKUP_LOCK_DEADLINE_SECONDS = 60
+# 启动错峰：距上次备份已到期时不立即开跑，给首屏数据加载留一个窗口，
+# 避免程序刚打开就整库备份抢磁盘。
+STARTUP_BACKUP_GRACE = timedelta(minutes=3)
+# 关机备份跳过窗口：刚成功备份过（如启动后触发的定时备份）就不再重复备份。
+SHUTDOWN_BACKUP_SKIP_WINDOW = timedelta(minutes=10)
 logger = logging.getLogger(__name__)
 
 
@@ -320,11 +325,13 @@ def _build_archive(
             "files": file_entries,
         }
         local_archive = work_dir / "complete-backup.glbkp"
+        # 压缩级别 1：备份内容以 SQLite 页为主，级别 6 相对级别 1 体积只小
+        # 少数百分比，CPU 时间却数倍，会让大库的每小时备份卡顿明显。
         with zipfile.ZipFile(
             local_archive,
             "w",
             compression=zipfile.ZIP_DEFLATED,
-            compresslevel=6,
+            compresslevel=1,
             strict_timestamps=False,
         ) as archive:
             archive.write(snapshot, "ledger.db")
@@ -335,7 +342,7 @@ def _build_archive(
                 "manifest.json",
                 json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"),
             )
-        validate_backup_archive(local_archive)
+        validate_backup_archive(local_archive, deep=False)
         destination.parent.mkdir(parents=True, exist_ok=True)
         partial = destination.with_name(f"{destination.name}.{uuid4().hex}.partial")
         try:
@@ -493,7 +500,15 @@ def list_backups(config: DatabaseBackupSettings, *, limit: int = 210) -> list[di
 
 def _validated_archive_members(
     archive: zipfile.ZipFile,
+    *,
+    deep: bool = True,
 ) -> tuple[dict[str, Any], dict[str, zipfile.ZipInfo]]:
+    """校验备份包结构；deep=True 时额外做 CRC 与逐成员 SHA-256。
+
+    深度校验要完整解压两遍，成本随库体积线性增长。刚写完的本地备份包内容
+    来自内存中已校验的快照，用浅校验（仅结构/清单一致性）即可；恢复外部包
+    时必须保持深度校验，防止篡改与损坏。
+    """
     infos = [info for info in archive.infolist() if not info.is_dir()]
     if len(infos) > MAX_ARCHIVE_FILES:
         raise BackupError("备份包文件数量超过安全限制")
@@ -518,9 +533,10 @@ def _validated_archive_members(
         members[info.filename] = info
     if "ledger.db" not in members or "manifest.json" not in members:
         raise BackupError("备份包缺少数据库或清单文件")
-    bad_member = archive.testzip()
-    if bad_member:
-        raise BackupError(f"备份包校验失败：{bad_member}")
+    if deep:
+        bad_member = archive.testzip()
+        if bad_member:
+            raise BackupError(f"备份包校验失败：{bad_member}")
     try:
         manifest = json.loads(archive.read("manifest.json"))
     except (json.JSONDecodeError, UnicodeDecodeError) as error:
@@ -543,9 +559,12 @@ def _validated_archive_members(
         if path in declared_paths or path not in expected_paths:
             raise BackupError("备份清单与压缩包内容不一致")
         info = members[path]
-        if item.get("size") != info.file_size or item.get("sha256") != _sha256_zip_member(
-            archive, info
-        ):
+        if deep:
+            if item.get("size") != info.file_size or item.get("sha256") != _sha256_zip_member(
+                archive, info
+            ):
+                raise BackupError(f"备份文件校验失败：{path}")
+        elif item.get("size") != info.file_size:
             raise BackupError(f"备份文件校验失败：{path}")
         declared_paths.add(path)
     if declared_paths != expected_paths:
@@ -553,12 +572,12 @@ def _validated_archive_members(
     return manifest, members
 
 
-def validate_backup_archive(path: Path) -> dict[str, Any]:
+def validate_backup_archive(path: Path, *, deep: bool = True) -> dict[str, Any]:
     if not path.is_file():
         raise BackupError("备份文件不存在")
     try:
         with zipfile.ZipFile(path, "r") as archive:
-            manifest, _ = _validated_archive_members(archive)
+            manifest, _ = _validated_archive_members(archive, deep=deep)
             return manifest
     except zipfile.BadZipFile as error:
         raise BackupError("备份文件不是有效的完整业务备份包") from error
@@ -744,6 +763,16 @@ class DatabaseBackupScheduler:
         self.refresh_schedule()
         self._loop_task = asyncio.create_task(self._loop())
 
+    def _has_recent_success(self) -> bool:
+        status = load_backup_status(self.database)
+        last_success_raw = status.get("last_success_at")
+        if not isinstance(last_success_raw, str):
+            return False
+        with suppress(ValueError):
+            last_success = datetime.fromisoformat(last_success_raw)
+            return utc_now() - last_success < SHUTDOWN_BACKUP_SKIP_WINDOW
+        return False
+
     async def stop(self, *, create_shutdown_backup: bool) -> None:
         self._stopping = True
         if self._loop_task:
@@ -755,7 +784,7 @@ class DatabaseBackupScheduler:
             await asyncio.gather(self._job, return_exceptions=True)
             self._job = None
         config = load_backup_settings(self.database, self.settings)
-        if create_shutdown_backup and config.backup_on_shutdown:
+        if create_shutdown_backup and config.backup_on_shutdown and not self._has_recent_success():
             try:
                 await self.run_backup("shutdown", allow_stopping=True)
             except Exception:  # noqa: BLE001
@@ -777,7 +806,9 @@ class DatabaseBackupScheduler:
             self._next_run_at = now + timedelta(hours=config.interval_hours)
         else:
             due = last_success + timedelta(hours=config.interval_hours)
-            self._next_run_at = now if due <= now else due
+            # 已到期也不立即开跑：refresh_schedule 只在启动时调用，
+            # 加一个错峰窗口避免打开程序后立刻整库备份。
+            self._next_run_at = now + STARTUP_BACKUP_GRACE if due <= now else due
 
     async def _loop(self) -> None:
         while True:

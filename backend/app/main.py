@@ -56,21 +56,33 @@ def create_app(
             cleanup_native_previews(app_settings.report_work_dir / "native-previews")
         with database.session_factory() as session:
             seed_initial_data(session)
-            try:
-                prune_audit_logs(
-                    session,
-                    max_rows=app_settings.audit_log_max_rows,
-                    retention_days=app_settings.audit_log_retention_days,
-                )
-            except Exception:
-                # 清理失败只跳过本次裁剪，绝不能阻断启动（否则每次重启都崩溃）。
-                logging.getLogger(__name__).exception("审计日志清理失败，已跳过本次裁剪")
-                session.rollback()
             session.commit()
+
+        def prune_audit_logs_background() -> None:
+            # 审计裁剪是大表上的 DELETE/Count（积压时可达秒级），放到后台执行，
+            # 不再阻塞启动；失败语义与旧实现一致：记录日志并跳过本次裁剪。
+            try:
+                with database.session_factory() as session:
+                    prune_audit_logs(
+                        session,
+                        max_rows=app_settings.audit_log_max_rows,
+                        retention_days=app_settings.audit_log_retention_days,
+                    )
+                    session.commit()
+            except Exception:  # noqa: BLE001
+                logging.getLogger(__name__).exception("审计日志清理失败，已跳过本次裁剪")
+
         await database_backup_scheduler.start()
+        prune_task = asyncio.create_task(asyncio.to_thread(prune_audit_logs_background))
         try:
             yield
         finally:
+            # 关闭前给后台裁剪一个有限窗口收尾，避免 engine.dispose 与它竞态；
+            # 超时/失败都不能阻断关闭流程。
+            try:
+                await asyncio.wait_for(prune_task, timeout=10)
+            except Exception:  # noqa: BLE001
+                pass
             await database_backup_scheduler.stop(
                 create_shutdown_backup=os.environ.get("GENE_LEDGER_DESKTOP_MODE") == "1"
             )

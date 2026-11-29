@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from datetime import date
+from datetime import date, datetime
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
@@ -134,6 +134,7 @@ def record_filters(
     experiment_date: date | None = None,
     report_generated: bool | None = None,
     include_locked: bool = True,
+    updated_after: datetime | None = None,
 ) -> list:
     filters = []
     if scope == "selected" and project_ids:
@@ -150,6 +151,11 @@ def record_filters(
         filters.append(ProjectRecord.report_generated == report_generated)
     if not include_locked:
         filters.append(ProjectRecord.locked.is_(False))
+    if updated_after is not None:
+        # 增量同步游标：updated_at 由 UTCDateTime 统一写成 naive UTC，
+        # SQLite 里 ISO 文本比较即时间比较。调用方应回退 1 秒窗口以覆盖
+        # 同秒内连续修改的边界。
+        filters.append(ProjectRecord.updated_at > updated_after)
     if search and search.strip():
         search_clause = record_search_filter(search, include_project_name=True)
         if search_clause is not None:
@@ -167,6 +173,7 @@ def list_records(
     experiment_date: date | None = None,
     report_generated: bool | None = None,
     include_locked: bool = True,
+    updated_after: datetime | None = Query(default=None),
     limit: int = Query(default=100, ge=1, le=10_000),
     offset: int = Query(default=0, ge=0),
     session: Session = Depends(get_session),
@@ -185,6 +192,7 @@ def list_records(
         experiment_date=experiment_date,
         report_generated=report_generated,
         include_locked=include_locked,
+        updated_after=updated_after,
     )
     base = select(ProjectRecord).where(*filters)
     total = session.scalar(select(func.count()).select_from(base.subquery())) or 0

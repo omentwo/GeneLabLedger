@@ -134,6 +134,15 @@ class ProjectRecord(Base, TimestampMixin):
         Index("ix_record_project_status", "project_id", "status"),
         Index("ix_record_project_position", "project_id", "position"),
         Index("ix_record_project_pathology", "project_id", "pathology_number"),
+        # 覆盖统计面板聚合（project_id, status 分组 + 日期求和），让大表
+        # 扫索引而不是回表。
+        Index(
+            "ix_record_project_dashboard",
+            "project_id",
+            "status",
+            "experiment_date",
+            "report_generated",
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
@@ -244,6 +253,10 @@ class ReportMapping(Base, TimestampMixin):
 
 class AuditLog(Base):
     __tablename__ = "audit_logs"
+    __table_args__ = (
+        # 裁剪溢出子查询按 (created_at, id) 排序取最旧行。
+        Index("ix_audit_created_id", "created_at", "id"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
     actor: Mapped[str] = mapped_column(String(80), default="admin", nullable=False)
