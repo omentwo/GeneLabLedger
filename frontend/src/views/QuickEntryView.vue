@@ -57,6 +57,7 @@ import {
   buildQuickEntryChanges,
   isMandatoryQuickEntryField,
   isClipboardEntryField,
+  nextRecordsSyncCursor,
   normalizeQuickEntrySettings,
   parseCombinedPathologyNumber,
   quickEntryDefaultValue,
@@ -80,6 +81,7 @@ const activeRecord = ref<ProjectRecord | null>(null);
 const activeRecordUnavailable = ref(false);
 const recordSearch = ref("");
 const recordsLoading = ref(false);
+const recordsSyncFailed = ref(false);
 const recordPaneCollapsed = ref(false);
 const focusMode = ref(false);
 const initializing = ref(false);
@@ -127,6 +129,17 @@ const fieldSettings = ref<QuickEntryProjectSettings>({
 });
 const contextDefaults = new Map<string, QuickEntryFieldDefaults>();
 let recordsLoadSequence = 0;
+// 增量同步游标（结果集中最大的 updated_at 原始字符串，严格 > 比较）与上次
+// 同步时间。大库下 30 秒轮询/窗口聚焦只拉真正有变化的记录；时间不回退，
+// 否则同秒批量写入的存量行每轮都会被误判为变更而退化成全量重拉。
+let recordsSyncCursor: string | null = null;
+let lastRecordsSyncAt = 0;
+let recordsSyncTicks = 0;
+const RECORDS_FOCUS_THROTTLE_MS = 5000;
+const RECORDS_RECONCILE_EVERY_TICKS = 10;
+// 记录侧栏只渲染可视裁剪窗：数据仍全量本地持有（下一条推进/搜索语义不变），
+// DOM 上限裁剪窗避免大库渲染出数万个节点阻塞主线程。
+const QUICK_ENTRY_RENDER_CAP = 300;
 let refreshTimer: number | undefined;
 let removeOpenRequestListener: (() => void) | undefined;
 let removeFieldsChangedListener: (() => void) | undefined;
@@ -196,6 +209,7 @@ const filteredRecords = computed(() => {
     record.pathology_number.toLocaleLowerCase().includes(term),
   );
 });
+const renderedRecords = computed(() => filteredRecords.value.slice(0, QUICK_ENTRY_RENDER_CAP));
 const isLocked = computed(() => activeRecord.value?.locked === true);
 const formReadonly = computed(
   () => saving.value || isLocked.value || activeRecordUnavailable.value,
@@ -435,9 +449,13 @@ async function copyPathologyNumber(pathologyNumber: string): Promise<boolean> {
 
 async function scrollRecordIntoView(recordId: string): Promise<void> {
   await nextTick();
-  const item = [...document.querySelectorAll<HTMLElement>(".record-list-item")]
-    .find((element) => element.dataset.recordId === recordId);
-  item?.scrollIntoView({ block: "nearest" });
+  // 按唯一 data 属性直接定位：列表做了渲染裁剪，目标不在裁剪窗内时静默跳过。
+  // record id 来自服务端 UUID；剥掉选择器特殊字符即可，不依赖部分 DOM 环境
+  // （jsdom）缺失的 CSS.escape。
+  const safeId = recordId.replace(/["\\\]]/g, "");
+  document
+    .querySelector<HTMLElement>(`.record-list-item[data-record-id="${safeId}"]`)
+    ?.scrollIntoView({ block: "nearest" });
 }
 
 function valuesForRecord(record: ProjectRecord): Record<string, string> {
@@ -547,6 +565,30 @@ function resolveFieldSettings(projectId: string): QuickEntryProjectSettings {
   );
 }
 
+/** 按本次结果集推进增量游标（原始字符串取最大，不做时间回退）。 */
+function trackRecordsSyncCursor(items: ProjectRecord[]): void {
+  recordsSyncCursor = nextRecordsSyncCursor(items) ?? recordsSyncCursor;
+}
+
+/** 全量/增量加载完成后共用的活跃记录核对逻辑。 */
+function reconcileActiveRecordAfterLoad(nextRecords: ProjectRecord[]): void {
+  const selected = activeRecord.value;
+  if (!selected) return;
+  const refreshed = nextRecords.find((record) => record.id === selected.id);
+  if (refreshed) {
+    activeRecordUnavailable.value = false;
+    if (isDirty.value) activeRecord.value = refreshed;
+    else loadRecordIntoForm(refreshed);
+    return;
+  }
+  if (!isDirty.value) {
+    resetCreateForm();
+  } else if (!activeRecordUnavailable.value) {
+    activeRecordUnavailable.value = true;
+    ElMessage.warning("当前记录已锁定或已生成报告并移出侧栏，未保存内容仍保留但不能再提交");
+  }
+}
+
 async function loadUnreportedRecords(projectId: string): Promise<void> {
   const sequence = ++recordsLoadSequence;
   recordsLoading.value = true;
@@ -573,27 +615,113 @@ async function loadUnreportedRecords(projectId: string): Promise<void> {
       ...new Map(items.map((record) => [record.id, record])).values(),
     ]);
     unreportedRecords.value = nextRecords;
-    const selected = activeRecord.value;
-    if (!selected) return;
-    const refreshed = nextRecords.find((record) => record.id === selected.id);
-    if (refreshed) {
-      activeRecordUnavailable.value = false;
-      if (isDirty.value) activeRecord.value = refreshed;
-      else loadRecordIntoForm(refreshed);
-      return;
-    }
-    if (!isDirty.value) {
-      resetCreateForm();
-    } else if (!activeRecordUnavailable.value) {
-      activeRecordUnavailable.value = true;
-      ElMessage.warning("当前记录已锁定或已生成报告并移出侧栏，未保存内容仍保留但不能再提交");
-    }
+    trackRecordsSyncCursor(items);
+    lastRecordsSyncAt = Date.now();
+    recordsSyncFailed.value = false;
+    reconcileActiveRecordAfterLoad(nextRecords);
   } catch (error) {
     if (sequence === recordsLoadSequence) {
       ElMessage.error(error instanceof Error ? error.message : "未生成报告记录读取失败");
     }
   } finally {
     if (sequence === recordsLoadSequence) recordsLoading.value = false;
+  }
+}
+
+/**
+ * 增量同步：只拉 updated_at 严格大于游标的记录并按 id 合并进侧栏。
+ * 不带服务端 report_generated/locked 过滤——变为已报告/锁定的记录也要回来，
+ * 本地 unreportedQuickEntryRecords 过滤时才会把它们移出侧栏。
+ * 周期对账（RECORDS_RECONCILE_EVERY_TICKS）：增量看不见删除，用一次 limit=1
+ * 的廉价 total 探测比对本地条数，不一致才做全量重拉。
+ * 失败必须可见：静默丢弃会造成列表/表头与服务端不一致，提示一次并自动重试。
+ */
+async function syncUnreportedRecordsIncremental(projectId: string): Promise<void> {
+  if (!recordsSyncCursor) return; // 初始全量加载尚未建立游标
+  if (saving.value || preparingClose.value) return; // 保存/关闭期间不并发同步
+  const sequence = ++recordsLoadSequence;
+  try {
+    recordsSyncTicks += 1;
+    if (recordsSyncTicks % RECORDS_RECONCILE_EVERY_TICKS === 0) {
+      const probe = await listRecords({
+        project_id: projectId,
+        include_locked: false,
+        report_generated: false,
+        limit: 1,
+      });
+      if (sequence !== recordsLoadSequence || projectId !== activeProjectId.value) return;
+      if (probe.total !== unreportedRecords.value.length) {
+        recordsSyncCursor = null;
+        await loadUnreportedRecords(projectId);
+        return;
+      }
+    }
+
+    const items: ProjectRecord[] = [];
+    let offset = 0;
+    let total = 0;
+    do {
+      const page = await listRecords({
+        project_id: projectId,
+        include_locked: true,
+        limit: 1000,
+        offset,
+        updated_after: recordsSyncCursor,
+      });
+      if (sequence !== recordsLoadSequence || projectId !== activeProjectId.value) return;
+      items.push(...page.items);
+      total = page.total;
+      offset += page.items.length;
+      if (!page.items.length) break;
+    } while (offset < total);
+    if (!items.length) {
+      lastRecordsSyncAt = Date.now();
+      recordsSyncFailed.value = false;
+      return;
+    }
+
+    const merged = new Map(unreportedRecords.value.map((record) => [record.id, record]));
+    for (const item of items) merged.set(item.id, item);
+    const nextRecords = unreportedQuickEntryRecords([...merged.values()]);
+    unreportedRecords.value = nextRecords;
+    trackRecordsSyncCursor(items);
+    lastRecordsSyncAt = Date.now();
+    recordsSyncFailed.value = false;
+    reconcileActiveRecordAfterLoad(nextRecords);
+  } catch (error) {
+    if (sequence === recordsLoadSequence) {
+      lastRecordsSyncAt = Date.now();
+      if (!recordsSyncFailed.value) {
+        recordsSyncFailed.value = true;
+        ElMessage.warning("后台同步失败，列表可能不是最新，稍后自动重试");
+      }
+      logError("quick-entry", "快速录入后台同步失败", error);
+    }
+  }
+}
+
+/** 侧栏滑到已加载末尾时向后补拉一页（服务端 position 排序稳定，偏移量可靠）。 */
+async function fetchNextUnreportedPage(projectId: string): Promise<ProjectRecord[]> {
+  try {
+    const page = await listRecords({
+      project_id: projectId,
+      include_locked: false,
+      report_generated: false,
+      limit: 1000,
+      offset: unreportedRecords.value.length,
+    });
+    const known = new Set(unreportedRecords.value.map((item) => item.id));
+    const fresh = page.items.filter((item) => !known.has(item.id));
+    if (fresh.length) {
+      unreportedRecords.value = unreportedQuickEntryRecords([
+        ...unreportedRecords.value,
+        ...fresh,
+      ]);
+      trackRecordsSyncCursor(fresh);
+    }
+    return fresh;
+  } catch {
+    return [];
   }
 }
 
@@ -673,11 +801,16 @@ async function activateProject(
   activeProjectId.value = projectId;
   recordSearch.value = "";
   unreportedRecords.value = [];
+  // 项目已切换：旧游标作废，等本次全量加载完成后重建。
+  recordsSyncCursor = null;
+  lastRecordsSyncAt = 0;
   fieldSettings.value = resolveFieldSettings(projectId);
   clipboardEnabled.value = clipboardAvailable && fieldSettings.value.clipboardEnabled;
   resetCreateForm();
   await router.replace({ name: "quick-entry", query: { project: projectId } });
-  await loadUnreportedRecords(projectId);
+  // 不再阻塞在记录加载上：quickEntryReady 与窗口可用不必等大库全量分页拉完，
+  // 列表由 recordsLoading 转圈异步补齐。
+  void loadUnreportedRecords(projectId);
 }
 
 async function handleProjectChange(projectId: string): Promise<void> {
@@ -1153,19 +1286,27 @@ async function saveExistingRecord(advance = true): Promise<ProjectRecord | undef
   ElMessage.success(`病理号 ${updated?.pathology_number ?? record.pathology_number} 已更新`);
   if (advance && fieldSettings.value.autoAdvanceAfterUpdate && nextRecordId) {
     const nextRecord = unreportedRecords.value.find((item) => item.id === nextRecordId);
-    if (nextRecord) {
-      loadRecordIntoForm(nextRecord);
-      await scrollRecordIntoView(nextRecord.id);
-      focusPathology();
-      const copied = await copyPathologyNumber(nextRecord.pathology_number);
-      if (copied) {
-        ElMessage.success(`已进入下一条记录，病理号 ${nextRecord.pathology_number} 已写入剪贴板`);
-      }
-      if (clipboardEnabled.value && fieldSettings.value.clipboardAutoContinue) return nextRecord;
-    }
-  } else if (advance && fieldSettings.value.autoAdvanceAfterUpdate && currentIndex >= 0) {
+    if (nextRecord) return await advanceToRecord(nextRecord);
+  }
+  // 已加载窗口的末尾不等于服务端末尾（其他窗口可能刚新增了记录）：补拉一页。
+  if (advance && fieldSettings.value.autoAdvanceAfterUpdate && !nextRecordId && currentIndex >= 0) {
+    const [nextRecord] = await fetchNextUnreportedPage(record.project_id);
+    if (nextRecord) return await advanceToRecord(nextRecord);
     ElMessage.info("已到最后一条记录");
   }
+}
+
+/** 保存后跳到下一条：载入表单、滚动可见、回焦病理号并自动复制病理号。 */
+async function advanceToRecord(nextRecord: ProjectRecord): Promise<ProjectRecord | undefined> {
+  loadRecordIntoForm(nextRecord);
+  await scrollRecordIntoView(nextRecord.id);
+  focusPathology();
+  const copied = await copyPathologyNumber(nextRecord.pathology_number);
+  if (copied) {
+    ElMessage.success(`已进入下一条记录，病理号 ${nextRecord.pathology_number} 已写入剪贴板`);
+  }
+  if (clipboardEnabled.value && fieldSettings.value.clipboardAutoContinue) return nextRecord;
+  return undefined;
 }
 
 function handleCombinedPathologyKeydown(event: KeyboardEvent): void {
@@ -1227,7 +1368,7 @@ function handleEntryKeydown(event: KeyboardEvent, field: FieldDefinition): void 
 
 let resumeClipboardAfterCloseCancel = false;
 const removeCloseGuard = registerWindowCloseGuard({
-  state: () => ({ dirty: isDirty.value, busy: saving.value || settingsSaving.value || initializing.value || clipboardBusy.value || recordsLoading.value || Boolean(projectRefreshPromise) }),
+  state: () => ({ dirty: isDirty.value, busy: saving.value || settingsSaving.value || initializing.value || clipboardBusy.value || Boolean(projectRefreshPromise) }),
   prepare: () => {
     preparingClose.value = true;
     resumeClipboardAfterCloseCancel = clipboardSession.status === "listening";
@@ -1348,7 +1489,11 @@ async function initialize(): Promise<void> {
 
 function refreshOnFocus(): void {
   if (preparingClose.value) return;
-  if (activeProjectId.value) void refreshProjectData(activeProjectId.value);
+  // 聚焦时改为增量同步并限流：大库全量分页在每次聚焦时都要跑一遍，
+  // 表现为主窗口/副窗口来回切换时周期性卡顿。
+  if (activeProjectId.value && Date.now() - lastRecordsSyncAt >= RECORDS_FOCUS_THROTTLE_MS) {
+    void syncUnreportedRecordsIncremental(activeProjectId.value);
+  }
   // WPS/Excel 手感：窗口获得焦点且用户未停留在任何输入控件时，光标回到
   // 病理号输入，直接打字即可录入；正在编辑其他字段时不抢焦点。
   const active = document.activeElement;
@@ -1357,7 +1502,7 @@ function refreshOnFocus(): void {
 
 function refreshRecordsPeriodically(): void {
   if (preparingClose.value) return;
-  if (activeProjectId.value) void loadUnreportedRecords(activeProjectId.value);
+  if (activeProjectId.value) void syncUnreportedRecordsIncremental(activeProjectId.value);
 }
 
 onMounted(() => {
@@ -1507,13 +1652,13 @@ onBeforeUnmount(() => {
 
           <el-scrollbar id="quick-entry-record-list" v-loading="recordsLoading" class="record-list">
             <button
-              v-for="record in filteredRecords"
+              v-for="record in renderedRecords"
               :key="record.id"
+              v-memo="[record.id, record.pathology_number, record.experiment_date, record.locked, activeRecord?.id === record.id]"
               type="button"
               class="record-list-item"
               :data-record-id="record.id"
               :class="{ active: activeRecord?.id === record.id }"
-              :disabled="saving"
               @click="selectRecord(record)"
             >
               <span class="record-pathology">{{ record.pathology_number }}</span>
@@ -1524,6 +1669,12 @@ onBeforeUnmount(() => {
             </button>
             <div v-if="!recordsLoading && !filteredRecords.length" class="record-list-empty">
               {{ recordSearch ? '没有匹配的病理号' : '暂无可快速录入记录' }}
+            </div>
+            <div
+              v-if="filteredRecords.length > renderedRecords.length"
+              class="record-list-empty"
+            >
+              已显示前 {{ renderedRecords.length }} 条，共 {{ filteredRecords.length }} 条，可输入搜索缩小范围
             </div>
           </el-scrollbar>
         </template>

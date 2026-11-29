@@ -52,6 +52,7 @@ const TOOL_WINDOW_TOOLS = Object.keys(TOOL_WINDOW_SPECS);
 let mainWindow = null;
 let quickEntryWindow = null;
 let quickEntryRendererReady = false;
+let quickEntryUnresponsiveNotified = false;
 let quickEntryPendingContext = null;
 let quickEntryChangeRevision = 0;
 const pendingQuickEntryProjectChanges = new Map();
@@ -684,7 +685,25 @@ function createQuickEntryWindow(context) {
   });
   quickEntryWindow.webContents.on("render-process-gone", () => {
     quickEntryRendererReady = false;
+    quickEntryUnresponsiveNotified = false;
     void clipboardFollower.close();
+  });
+  // 渲染层长时间阻塞（如大库列表重建）时给用户明确反馈，而不是"窗口点不动
+  // 又关不掉"。unresponsive/responsive 成对出现，flag 防止重复弹窗。
+  quickEntryWindow.webContents.on("unresponsive", () => {
+    if (quickEntryUnresponsiveNotified || !quickEntryWindow || quickEntryWindow.isDestroyed()) return;
+    quickEntryUnresponsiveNotified = true;
+    void dialog.showMessageBox(quickEntryWindow, {
+      type: "warning",
+      title: "窗口暂时无响应",
+      message: "快速录入窗口暂时无响应（正在处理大量数据），请稍候。",
+      detail: "通常几秒内会自动恢复；若长时间无响应，可从任务栏强制关闭窗口。",
+      buttons: ["等待恢复"],
+      noLink: true,
+    });
+  });
+  quickEntryWindow.webContents.on("responsive", () => {
+    quickEntryUnresponsiveNotified = false;
   });
   quickEntryWindow.on("hide", () => pauseClipboardFollow("窗口已隐藏，接收已暂停"));
   quickEntryWindow.on("minimize", () => pauseClipboardFollow("窗口已最小化，接收已暂停"));
@@ -703,6 +722,7 @@ function createQuickEntryWindow(context) {
     if (quickEntryBoundsTimer) clearTimeout(quickEntryBoundsTimer);
     quickEntryBoundsTimer = null;
     quickEntryRendererReady = false;
+    quickEntryUnresponsiveNotified = false;
     quickEntryPendingContext = null;
     quickEntryWindow = null;
   });
@@ -1012,7 +1032,9 @@ function registerDesktopHandlers() {
 
   ipcMain.handle("gene-ledger:open-quick-entry", (event, payload) => {
     assertTrustedIpcSender(event);
-    if (closeCoordinator.pending || quitting) throw new Error("请先完成当前关闭操作");
+    if (closeCoordinator.pending || quitting) {
+      throw new Error("快速录入窗口正在结束上一次关闭流程，请稍候再试；若持续出现请重启应用");
+    }
     showQuickEntryWindow(payload);
   });
 

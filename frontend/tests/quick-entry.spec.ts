@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { FieldDefinition, ProjectRecord } from "@/types/api";
 import {
   buildQuickEntryChanges,
+  nextRecordsSyncCursor,
   normalizeQuickEntrySettings,
   parseCombinedPathologyNumber,
   resolveQuickEntryProjectSettings,
@@ -203,5 +204,32 @@ describe("quick entry record operations", () => {
       { ...record("2", true), position: 2 },
       { ...record("4"), position: 4, locked: true },
     ]).map((item) => item.id)).toEqual(["1", "3"]);
+  });
+
+  it("picks the raw maximum updated_at string as the sync cursor", () => {
+    expect(nextRecordsSyncCursor([
+      { ...record("1"), updated_at: "2026-11-29T01:49:33.002844Z" },
+      { ...record("2"), updated_at: "2026-11-29T01:50:00.000000Z" },
+      { ...record("3"), updated_at: "2026-11-29T01:49:59.999999Z" },
+    ])).toBe("2026-11-29T01:50:00.000000Z");
+  });
+
+  it("keeps records sharing one bulk-write timestamp below the cursor without rollback", () => {
+    // 同秒批量写入：游标等于该时间戳本身且不回退，下一轮增量不应再匹配到它们
+    const cursor = nextRecordsSyncCursor([
+      { ...record("1"), updated_at: "2026-11-29T01:44:32.281000Z" },
+      { ...record("2"), updated_at: "2026-11-29T01:44:32.281000Z" },
+    ]);
+    expect(cursor).toBe("2026-11-29T01:44:32.281000Z");
+    expect("2026-11-29T01:44:32.281000Z" > (cursor as string)).toBe(false);
+  });
+
+  it("ignores empty or invalid updated_at values and returns null when nothing is usable", () => {
+    expect(nextRecordsSyncCursor([])).toBeNull();
+    expect(nextRecordsSyncCursor([record("1"), record("2")])).toBeNull();
+    expect(nextRecordsSyncCursor([
+      record("1"),
+      { ...record("2"), updated_at: "2026-11-29T01:44:32.281000Z" },
+    ])).toBe("2026-11-29T01:44:32.281000Z");
   });
 });

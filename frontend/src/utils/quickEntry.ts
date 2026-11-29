@@ -256,3 +256,21 @@ export function unreportedQuickEntryRecords(records: ProjectRecord[]): ProjectRe
     .slice()
     .sort((left, right) => left.position - right.position || left.id.localeCompare(right.id));
 }
+
+/**
+ * 增量同步游标：取集合中最大的 updated_at 原始字符串。
+ *
+ * 服务端序列化带 UTC 标记与微秒（如 2026-11-29T01:49:33.002844Z），直接用
+ * 原始串可避免 Date.parse 的毫秒截断；不做任何时间回退——回退窗口会让
+ * "同一秒批量写入"的存量记录每轮都被误判为变更，退化为全量重拉。空集合
+ * 或全部无效值返回 null（表示游标未建立，调用方应跳过增量轮询）。
+ */
+export function nextRecordsSyncCursor(records: ProjectRecord[]): string | null {
+  let cursor: string | null = null;
+  for (const record of records) {
+    const value = record.updated_at;
+    if (typeof value !== "string" || !value.trim()) continue;
+    if (cursor === null || value > cursor) cursor = value;
+  }
+  return cursor;
+}
