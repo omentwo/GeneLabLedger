@@ -103,7 +103,7 @@ wheels = [
 
 [[package]]
 name = "gene-lab-ledger-backend"
-version = "2.4.16"
+version = "2.4.17"
 source = { virtual = "." }
 dependencies = [
     { name = "alembic" },
