@@ -19,7 +19,10 @@ import DashboardChart from "@/components/dashboard/DashboardChart.vue";
 import { useAppStore } from "@/stores/app";
 import type { DashboardSummary } from "@/types/api";
 import { chartLabelColor, projectColorSlot, useChartPalette } from "@/utils/chartPalette";
+import { escapeHtml } from "@/utils/escapeHtml";
 import { prefersReducedMotion, useAnimatedNumber } from "@/utils/motion";
+import { createStructureHoverTracker } from "@/utils/structureHover";
+import { buildStructureTooltip } from "@/utils/structureTooltip";
 
 const appStore = useAppStore();
 const router = useRouter();
@@ -28,6 +31,14 @@ const loading = ref(false);
 const errorMessage = ref("");
 const selectedProjectId = ref("");
 const trendMonths = ref<6 | 12>(12);
+const structureChartRef = ref<InstanceType<typeof DashboardChart> | null>(null);
+// 悬停目标保存在非响应式变量里：formatter 可读取最新值，但不会触发 option 重算与整图 setOption。
+const structureHover = createStructureHoverTracker({
+  highlight: (target) => structureChartRef.value?.highlight(target),
+  downplay: (target) => structureChartRef.value?.downplay(target),
+  isOnBar: (x, y) => structureChartRef.value?.hasMarkAt(x, y) ?? false,
+  refreshTooltip: (x, y) => structureChartRef.value?.refreshTooltip(x, y),
+});
 const countFormatter = new Intl.NumberFormat("zh-CN");
 let requestController: AbortController | null = null;
 const chartPalette = useChartPalette();
@@ -49,6 +60,8 @@ const chartStagger = (step: number) => ({
   animationDelay: (index: number) => index * step,
   animationDelayUpdate: (index: number) => index * Math.round(step / 2),
 });
+// ECharts 的 tooltip 不读取主题变量，三张图共用的外观写在这里
+const TOOLTIP_EXTRA_CSS = "padding:10px 12px;border-radius:10px;box-shadow:0 6px 18px rgba(24, 30, 52, 0.12);";
 
 function formatCount(value: number): string {
   return countFormatter.format(value);
@@ -58,13 +71,24 @@ function cssColor(name: string, fallback: string): string {
   return chartPalette.value[name] || fallback;
 }
 
-function escapeHtml(value: string): string {
-  return value.replace(/[&<>"]/g, (character) => ({
-    "&": "&amp;",
-    "<": "&lt;",
-    ">": "&gt;",
-    '"': "&quot;",
-  })[character] ?? character);
+function formatStructureTooltip(raw: unknown): string {
+  return buildStructureTooltip({
+    params: raw,
+    target: structureHover.target,
+    sources: projectComposition.value.map(({ project, totals }) => ({
+      name: project.name,
+      color: projectColor(project.id),
+      totals,
+    })),
+    months: compositionMonths.value,
+    colors: {
+      text: cssColor("--app-text", "#25304a"),
+      muted: cssColor("--app-muted", "#606b80"),
+      accent: cssColor("--app-primary-text", "#5968ca"),
+      activeBackground: cssColor("--app-primary-soft", "rgba(89, 104, 202, 0.12)"),
+    },
+    formatCount,
+  });
 }
 
 const activeProjectName = computed(
@@ -111,6 +135,7 @@ const lineChartOption = computed<EChartsCoreOption>(() => {
       backgroundColor: cssColor("--app-card", "#ffffff"),
       borderColor: border,
       textStyle: { color: cssColor("--app-text", "#25304a") },
+      extraCssText: TOOLTIP_EXTRA_CSS,
       formatter: (params: unknown) => {
         const item = Array.isArray(params) ? params[0] as { axisValue?: string; value?: number } : null;
         return item
@@ -163,11 +188,13 @@ const allProjects = computed(() =>
 const topProjects = computed(() => allProjects.value.slice(0, PROJECT_RANKING_LIMIT));
 const topProjectMax = computed(() => Math.max(1, ...topProjects.value.map((project) => project.current_month)));
 const compositionMonthly = computed(() => summary.value?.monthly.slice(-trendMonths.value) ?? []);
-const compositionMonthKeys = computed(() => new Set(compositionMonthly.value.map((item) => item.month)));
+const compositionMonths = computed(() => compositionMonthly.value.map((item) => item.month));
+// 每个元素对应图里的一个 series；totals 是该项目「月份 → 例数」的索引
 const projectComposition = computed(() =>
-  allProjects.value.filter((project) =>
-    project.monthly.some((item) => compositionMonthKeys.value.has(item.month) && item.total > 0),
-  ),
+  allProjects.value.flatMap((project) => {
+    const totals = new Map(project.monthly.map((item) => [item.month, item.total]));
+    return compositionMonths.value.some((month) => (totals.get(month) ?? 0) > 0) ? [{ project, totals }] : [];
+  }),
 );
 const workloadChartHeight = computed(() => `${Math.max(330, allProjects.value.length * 46 + 88)}px`);
 
@@ -182,12 +209,16 @@ const structureChartOption = computed<EChartsCoreOption>(() => ({
   ...chartStagger(80),
   aria: { enabled: true },
   grid: { left: 8, right: 10, top: 18, bottom: 74, containLabel: true },
+  // 轴指针默认会把光标所在月份的整列送入高亮态；柱段的描边和阴影应只跟随悬停的那一段
+  axisPointer: { triggerEmphasis: false },
   tooltip: {
     trigger: "axis",
     axisPointer: { type: "shadow" },
     backgroundColor: cssColor("--app-card", "#ffffff"),
     borderColor: cssColor("--app-border", "#e0e4ee"),
     textStyle: { color: cssColor("--app-text", "#25304a") },
+    extraCssText: TOOLTIP_EXTRA_CSS,
+    formatter: formatStructureTooltip,
   },
   legend: {
     type: "scroll",
@@ -218,12 +249,26 @@ const structureChartOption = computed<EChartsCoreOption>(() => ({
     axisLabel: { color: cssColor("--app-muted", "#606b80") },
     splitLine: { lineStyle: { color: cssColor("--app-border", "#e0e4ee"), type: "dashed" } },
   },
-  series: projectComposition.value.map((project) => ({
+  series: projectComposition.value.map(({ project, totals }) => ({
     name: project.name,
     type: "bar",
     stack: "current-month-total",
     barMaxWidth: 42,
-    emphasis: { focus: "series" },
+    emphasis: {
+      // 悬停某一段时其他项目变淡，同一项目各月保持原样，便于跨月对比
+      focus: "series",
+      itemStyle: {
+        borderColor: cssColor("--app-card", "#ffffff"),
+        borderWidth: 2,
+        shadowBlur: 10,
+        shadowColor: "rgba(30, 35, 60, 0.24)",
+      },
+      label: { fontWeight: 800 },
+    },
+    blur: {
+      itemStyle: { opacity: 0.26 },
+      label: { opacity: 0.3 },
+    },
     itemStyle: { color: projectColor(project.id) },
     label: {
       show: true,
@@ -237,10 +282,7 @@ const structureChartOption = computed<EChartsCoreOption>(() => ({
       color: chartLabelColor(projectColor(project.id)),
       fontWeight: 700,
     },
-    data: compositionMonthly.value.map((month) => {
-      const value = project.monthly.find((item) => item.month === month.month)?.total ?? 0;
-      return { value, projectId: project.id };
-    }),
+    data: compositionMonths.value.map((month) => ({ value: totals.get(month) ?? 0, projectId: project.id })),
   })),
 }));
 
@@ -269,6 +311,7 @@ const projectChartOption = computed<EChartsCoreOption>(() => {
       backgroundColor: cssColor("--app-card", "#ffffff"),
       borderColor: cssColor("--app-border", "#e0e4ee"),
       textStyle: { color: cssColor("--app-text", "#25304a") },
+      extraCssText: TOOLTIP_EXTRA_CSS,
     },
     xAxis: {
       type: "value",
@@ -327,6 +370,8 @@ function openProjectFromChart(params: unknown): void {
 }
 
 watch(selectedProjectId, () => void loadDashboard());
+// option 重算后下标可能失效；图表里的高亮与变淡由 DashboardChart 在重绘时复位
+watch(structureChartOption, () => structureHover.reset());
 watch(
   () => appStore.projects.map((project) => project.id),
   (projectIds) => {
@@ -413,7 +458,17 @@ onBeforeUnmount(() => requestController?.abort());
             <div><span class="panel-eyebrow">结构</span><h2>月度项目构成</h2><p>每月柱高为当月总例数，颜色区分项目</p></div>
             <div class="range-switch" aria-label="构成时间范围"><button type="button" :class="{ active: trendMonths === 6 }" @click="trendMonths = 6">近 6 月</button><button type="button" :class="{ active: trendMonths === 12 }" @click="trendMonths = 12">近 12 月</button></div>
           </header>
-          <DashboardChart v-if="projectComposition.length" class="structure-chart" :option="structureChartOption" :label="`${activeProjectName}近 ${trendMonths} 个月各项目实验量堆叠柱状图`" @chart-click="openProjectFromChart" />
+          <DashboardChart
+            v-if="projectComposition.length"
+            ref="structureChartRef"
+            class="structure-chart"
+            :option="structureChartOption"
+            :label="`${activeProjectName}近 ${trendMonths} 个月各项目实验量堆叠柱状图`"
+            @chart-click="openProjectFromChart"
+            @chart-hover="structureHover.hover"
+            @chart-hover-end="structureHover.leave"
+            @chart-leave="structureHover.leaveChart"
+          />
           <div v-else class="panel-empty">当前周期暂无项目数据</div>
         </article>
       </section>
