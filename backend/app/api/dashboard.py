@@ -56,7 +56,13 @@ def dashboard_summary(
         func.sum(ProjectRecord.report_generated).label("reported"),
         func.sum(
             case(
-                (and_(ProjectRecord.experiment_date >= recent_start, ProjectRecord.experiment_date <= today), 1),
+                (
+                    and_(
+                        ProjectRecord.experiment_date >= recent_start,
+                        ProjectRecord.experiment_date <= today,
+                    ),
+                    1,
+                ),
                 else_=0,
             )
         ).label("recent"),
@@ -108,7 +114,15 @@ def dashboard_summary(
     report_generated = 0
     total_records = 0
 
-    for row_project_id, record_status, total, reported, recent, current_count, previous_count in session.execute(
+    for (
+        row_project_id,
+        record_status,
+        total,
+        reported,
+        recent,
+        current_count,
+        previous_count,
+    ) in session.execute(
         counts_statement
     ).all():
         total_records += total
